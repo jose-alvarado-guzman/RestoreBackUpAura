@@ -29,6 +29,18 @@ TIMEOUT = 30
 
 
 def get_token(client_id: str, client_secret: str) -> str:
+    """Obtain an OAuth2 bearer token from the Aura API.
+
+    Args:
+        client_id: Aura API client ID.
+        client_secret: Aura API client secret.
+
+    Returns:
+        The access token to send in the ``Authorization: Bearer`` header.
+
+    Raises:
+        requests.HTTPError: If the credentials are rejected or the request fails.
+    """
     resp = requests.post(
         f"{BASE_URL}/oauth/token",
         auth=(client_id, client_secret),
@@ -40,30 +52,91 @@ def get_token(client_id: str, client_secret: str) -> str:
 
 
 class Aura:
+    """Minimal client for the Neo4j Aura API (v1) endpoints used by this script."""
+
     def __init__(self, token: str):
+        """Create a client with an authenticated HTTP session.
+
+        Args:
+            token: Bearer token returned by :func:`get_token`.
+        """
         self.s = requests.Session()
         self.s.headers.update(
             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         )
 
     def _req(self, method: str, path: str, **kw):
+        """Send a request to ``/v1{path}`` and return the decoded JSON body.
+
+        Args:
+            method: HTTP method, e.g. ``"GET"`` or ``"POST"``.
+            path: API path relative to ``/v1``, starting with ``/``.
+            **kw: Extra keyword arguments passed to ``requests.Session.request``
+                (e.g. ``params`` or ``json``).
+
+        Returns:
+            The parsed JSON response, or an empty dict if the body is empty.
+
+        Exits:
+            Terminates the program with the HTTP status and response text on any
+            non-2xx response.
+        """
         resp = self.s.request(method, f"{BASE_URL}/v1{path}", timeout=TIMEOUT, **kw)
         if not resp.ok:
             sys.exit(f"API error {resp.status_code} on {method} {path}: {resp.text}")
         return resp.json() if resp.content else {}
 
     def instance(self, instance_id: str) -> dict:
+        """Get the details of an instance (name, status, region, memory, ...).
+
+        Args:
+            instance_id: ID of the Aura instance.
+
+        Returns:
+            The instance's ``data`` object from the API.
+        """
         return self._req("GET", f"/instances/{instance_id}")["data"]
 
     def snapshots(self, instance_id: str, date: str | None = None) -> list[dict]:
+        """List the snapshots of an instance.
+
+        Args:
+            instance_id: ID of the Aura instance.
+            date: Optional ``YYYY-MM-DD`` day to restrict the listing to.
+
+        Returns:
+            A list of snapshot objects (``snapshot_id``, ``timestamp``,
+            ``profile``, ``status``, ...).
+        """
         params = {"date": date} if date else None
         return self._req("GET", f"/instances/{instance_id}/snapshots", params=params)["data"]
 
     def restore(self, instance_id: str, snapshot_id: str) -> dict:
+        """Restore a snapshot over the same instance, OVERWRITING its current data.
+
+        Args:
+            instance_id: ID of the instance to restore into (and the snapshot's source).
+            snapshot_id: ID of the snapshot to restore.
+
+        Returns:
+            The API response; the restore itself runs asynchronously.
+        """
         return self._req("POST", f"/instances/{instance_id}/snapshots/{snapshot_id}/restore")
 
     def clone(self, source: dict, snapshot_id: str, name: str) -> dict:
-        """Create a new instance from a snapshot, copying the source's configuration."""
+        """Create a new instance from a snapshot, copying the source's configuration.
+
+        Args:
+            source: Source instance details (as returned by :meth:`instance`) with
+                its ``id`` included. ``version``, ``region``, ``memory``, ``type``,
+                ``tenant_id`` and ``cloud_provider`` are copied when present.
+            snapshot_id: ID of the snapshot to create the new instance from.
+            name: Name for the new instance.
+
+        Returns:
+            The new instance's ``data`` object, including its ``id`` and the
+            one-time ``connection_url``, ``username`` and ``password``.
+        """
         body = {"name": name, "source_instance_id": source["id"], "source_snapshot_id": snapshot_id}
         for key in ("version", "region", "memory", "type", "tenant_id", "cloud_provider"):
             if source.get(key):
@@ -72,6 +145,11 @@ class Aura:
 
 
 def print_snapshots(snaps: list[dict]) -> None:
+    """Print snapshots as an aligned table, or a notice if there are none.
+
+    Args:
+        snaps: Snapshot objects as returned by :meth:`Aura.snapshots`.
+    """
     if not snaps:
         print("No snapshots found.")
         return
@@ -84,6 +162,17 @@ def print_snapshots(snaps: list[dict]) -> None:
 
 
 def wait_until_running(aura: Aura, instance_id: str, poll: int = 15, max_wait: int = 3600) -> None:
+    """Block until an instance reports status ``running``.
+
+    Args:
+        aura: Authenticated :class:`Aura` client.
+        instance_id: ID of the instance to watch.
+        poll: Seconds between status checks.
+        max_wait: Maximum seconds to wait before giving up.
+
+    Exits:
+        Terminates the program if the instance is not running after ``max_wait``.
+    """
     start = time.time()
     # Give the API a moment to flip the status to "restoring".
     time.sleep(5)
@@ -97,6 +186,7 @@ def wait_until_running(aura: Aura, instance_id: str, poll: int = 15, max_wait: i
 
 
 def main() -> None:
+    """Parse arguments and list, restore or clone a snapshot as requested."""
     # Load .env from the script's folder (real environment variables take precedence).
     load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
